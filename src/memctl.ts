@@ -66,11 +66,11 @@ switch (command) {
     let includeSuperseded = false;
     for (let i = 0; i < args.length; i++) {
       if (args[i] === "--limit") {
-        limit = Number(args[++i]);
+        limit = Number(args[++i] ?? "");   // main 的 tsconfig 开了 noUncheckedIndexedAccess
       } else if (args[i] === "--include-superseded") {
         includeSuperseded = true;
       } else {
-        rest.push(args[i]);
+        rest.push(args[i] ?? "");
       }
     }
     const query = rest.join(" ");

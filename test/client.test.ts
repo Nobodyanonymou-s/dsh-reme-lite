@@ -35,6 +35,8 @@ interface BundleExports {
   Heatmap: (props: Record<string, any>) => Element;
   Legend: (props: Record<string, any>) => Element;
   heatmapColumns: (days: any[], weeks: number, today: Date) => any[][];
+  healthLine: (digest: unknown, t: (key: string) => string) => string | null;
+  clampBudget: (value: unknown, fallback: number) => number;
   readConfig: (ctx: any) => { values: unknown; error?: string };
   formActions: (ctx: any) => unknown;
   COLORS: Record<string, string>;
@@ -90,8 +92,16 @@ function fakeReact() {
   };
 }
 
-function makeCtx(configForms: unknown): { ctx: any; registrations: Registration[] } {
+function makeCtx(configForms: unknown): {
+  ctx: any;
+  registrations: Registration[];
+  dicts: Record<string, any>;
+} {
   const registrations: Registration[] = [];
+  // Locale dictionaries land here through apply(), so tests can assert on the
+  // shipped wording without reaching into the bundle's private scope.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const dicts: Record<string, any> = {};
   const ctx: any = {
     effect: (fn: () => void) => {
       fn();
@@ -99,7 +109,10 @@ function makeCtx(configForms: unknown): { ctx: any; registrations: Registration[
     },
     locale: {
       bind: () => (key: string) => key,
-      register: () => () => {},
+      register: (ns: string, dict: Record<string, string>) => {
+        dicts[ns] = dict;
+        return () => {};
+      },
     },
     slots: {
       inject: (_name: string, fn: () => unknown) => fn(),
@@ -110,7 +123,7 @@ function makeCtx(configForms: unknown): { ctx: any; registrations: Registration[
     },
     configForms,
   };
-  return { ctx, registrations };
+  return { ctx, registrations, dicts };
 }
 
 /** The section registration is what every interaction test starts from. */
@@ -322,6 +335,79 @@ describe("the compiled client bundle", () => {
     }
   });
 
+  it("clampBudget pins the brief budget to whole characters within range", async () => {
+    const row = await loadBundle();
+    const exports = instantiate(row);
+    assert.equal(exports.clampBudget("50", 900), 200, "keystrokes below the floor clamp up");
+    assert.equal(exports.clampBudget("9999", 900), 4000, "keystrokes above the ceiling clamp down");
+    assert.equal(exports.clampBudget("1200.6", 900), 1201, "a fractional value rounds to whole characters");
+    assert.equal(exports.clampBudget("abc", 900), 900, "anything unreadable falls back");
+  });
+
+  it("the brief row renders its switch and budget, and posts clamped values", async () => {
+    const row = await loadBundle();
+    const exports = instantiate(row);
+    const { ctx, registrations, dicts } = makeCtx(undefined);
+    exports.apply(ctx);
+    const zh = dicts["node-memory"].zh;
+
+    const posts: Array<{ url: unknown; body: any }> = [];
+    vi.stubGlobal("fetch", async (url: unknown, init: any) => {
+      posts.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+      // The write path adopts the returned status, so the echo carries the
+      // brief settings exactly as the Host now holds them.
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          status: {
+            total: 1,
+            workspace: "C:/mem",
+            days: [],
+            settings: { language: "zh", dreamEnabled: false, briefEnabled: true, briefBudget: 200 },
+            task: null,
+          },
+        }),
+      };
+    });
+
+    try {
+      const registration = sectionRegistration(registrations);
+      const props = { t: (key: string) => zh[key] ?? key, ...registration.options.inject() };
+      const tree = registration.component(props);
+
+      const checkboxes: any[] = [];
+      let budget: any = null;
+      const walk = (node: any): void => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "input" && node.props.type === "checkbox") checkboxes.push(node);
+        if (node.type === "input" && node.props.type === "number") budget = node;
+        for (const child of node.children || []) walk(child);
+      };
+      walk(tree);
+
+      assert.equal(checkboxes.length, 2, "the consolidation switch and the brief switch");
+      assert.ok(budget, "the brief budget is a number input");
+      assert.equal(checkboxes[1].props.checked, false, "off until the Host reports otherwise");
+      assert.equal(budget.props.value, "", "no status yet: the budget renders empty, it does not guess");
+      const text = collectText(tree).join(" ");
+      assert.ok(text.includes("会话简报"), "the brief switch is labelled in the shipped wording");
+
+      checkboxes[1].props.onChange({ target: { checked: true } });
+      budget.props.onChange({ target: { value: "50" } });
+      budget.props.onChange({ target: { value: "9999" } });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const bodies = posts.map((post) => post.body);
+      assert.ok(posts.every((post) => post.url === "/node-memory/settings"), "writes go to the settings route");
+      assert.deepEqual(bodies[0], { briefEnabled: true }, "the brief switch posts");
+      assert.deepEqual(bodies[1], { briefBudget: 200 }, "the budget clamps before POST");
+      assert.deepEqual(bodies[2], { briefBudget: 4000 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("a failed write surfaces the failure instead of pretending", async () => {
     const row = await loadBundle();
     const exports = instantiate(row);
@@ -348,5 +434,85 @@ describe("the compiled client bundle", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  describe("healthLine", () => {
+    // A translator over placeholder templates, the shape the real DICT has:
+    // the dict owns word order, the function only splices numbers in.
+    const templates: Record<string, string> = {
+      kbHead: "{n} nodes",
+      kbChars: "{c} chars",
+      kbDangling: "{n} dangling",
+      kbOrphans: "{n} orphans",
+      kbNearDuplicates: "{n} near-duplicates",
+      lastRun: "last consolidation",
+    };
+    const t = (key: string) => templates[key] ?? key;
+    const identity = (key: string) => key;
+    const full = {
+      nodes: 34,
+      chars: 128400,
+      byDir: { wiki: 18, personal: 8 },
+      indexPage: { path: "digest/index.md", chars: 2400 },
+      danglingLinks: 3,
+      orphanNodes: 5,
+      nearDuplicates: 2,
+      lastDreamAt: "2026-11-08T15:00:00.000Z",
+    };
+
+    it("the line carries the node count, the k-rounded size, and every metric", async () => {
+      const row = await loadBundle();
+      const line = instantiate(row).healthLine(full, t);
+      assert.ok(line, "a full digest segment yields a line");
+      assert.ok(line.includes("34"), "node count");
+      assert.ok(line.includes("128k"), "chars round to k above a thousand");
+      assert.ok(line.includes("3 dangling"), "dangling links and their count");
+      assert.ok(line.includes("5 orphans"));
+      assert.ok(line.includes("2 near-duplicates"));
+      assert.ok(line.includes("last consolidation 11-08"), "the last run, month-day only");
+    });
+
+    it("no digest segment — an old host — means no line, not an error", async () => {
+      const row = await loadBundle();
+      const exports = instantiate(row);
+      assert.equal(exports.healthLine(null, identity), null);
+      assert.equal(exports.healthLine(undefined, identity), null);
+      assert.equal(exports.healthLine("digest", identity), null);
+      assert.equal(exports.healthLine({}, identity), null, "no nodes field, no line");
+      assert.equal(exports.healthLine({ nodes: "34" }, identity), null, "a count that is not a number is no count");
+    });
+
+    it("a metric the host could not compute is skipped, not shown as zero", async () => {
+      const row = await loadBundle();
+      const line = instantiate(row).healthLine(
+        { ...full, danglingLinks: null, chars: 940, lastDreamAt: null },
+        t,
+      );
+      assert.ok(line);
+      assert.ok(!line.includes("dangling"), "the unknown metric disappears");
+      assert.ok(line.includes("5 orphans") && line.includes("2 near-duplicates"), "the known ones stay");
+      assert.ok(line.includes("940"), "sizes under a thousand stay themselves");
+      assert.ok(!line.includes("11-08"), "no last run, no date");
+    });
+
+    it("both dictionaries own the health words — and the shipped wording is pinned", async () => {
+      const row = await loadBundle();
+      const exports = instantiate(row);
+      const { ctx, dicts } = makeCtx(undefined);
+      exports.apply(ctx);
+      const dict = dicts["node-memory"];
+      assert.ok(dict, "apply registers the locale dictionary");
+      for (const key of ["kbHead", "kbChars", "kbDangling", "kbOrphans", "kbNearDuplicates"]) {
+        assert.ok(dict.zh[key], `zh carries ${key}`);
+        assert.ok(dict.en[key], `en carries ${key}`);
+      }
+      const zh = exports.healthLine(full, (key) => dict.zh[key] ?? key);
+      assert.equal(zh, "知识库：34 节点 / 128k 字符 · 断链 3 · 孤儿 5 · 疑似重复 2 · 上次整理 11-08");
+      const en = exports.healthLine(full, (key) => dict.en[key] ?? key);
+      assert.equal(
+        en,
+        "Knowledge base: 34 nodes / 128k chars · 3 dangling · 5 orphans · 2 near-duplicates · last consolidation 11-08",
+      );
+    });
   });
 });

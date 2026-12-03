@@ -222,3 +222,60 @@ it("a supersedes target outside the memory nodes is refused", async () => {
     /Error: supersedes path escapes the memory workspace/,
   );
 });
+
+// --- tooling-req #105: the three accepted forms (bare name / scoped name / full path) ---
+
+it("a bare node name resolves to the one node that carries it", async () => {
+  const { root, tools } = await plugin();
+  const write = tools.find((tool: any) => tool.name === "memory_write");
+  const search = tools.find((tool: any) => tool.name === "memory_search");
+
+  await write.execute({ path: "digest/wiki/回滚流程.md", content: "回滚先切流量再回版本。", name: "回滚流程" }, EXEC);
+  const result = await write.execute(
+    { path: "digest/wiki/回滚流程-2026-11.md", content: "# 回滚流程\n\n回滚先回版本，流量不动。", name: "回滚流程", supersedes: "回滚流程" },
+    EXEC,
+  );
+  assert.match(result, /Marked digest\/wiki\/回滚流程\.md as superseded/);
+  const newText = await readFile(join(root, "digest/wiki/回滚流程-2026-11.md"), "utf8");
+  assert.match(newText, /supersedes: digest\/wiki\/回滚流程\.md/, "the chain records the full path, not the bare name");
+  const oldText = await readFile(join(root, "digest/wiki/回滚流程.md"), "utf8");
+  assert.match(oldText, /status: superseded/);
+  const fresh = await search.execute({ query: "回滚流程" }, EXEC);
+  assert.ok(!fresh.includes("回滚流程.md:"), "the superseded node is hidden by default");
+  const trail = await search.execute({ query: "回滚流程", include_superseded: true }, EXEC);
+  assert.match(trail, /回滚流程\.md:\d+-\d+/, "and reachable with include_superseded");
+});
+
+it("a scoped name resolves within its directory, and a non-.md name is refused", async () => {
+  const { tools } = await plugin();
+  const write = tools.find((tool: any) => tool.name === "memory_write");
+  await write.execute({ path: "digest/wiki/发布窗口.md", content: OLD_BODY, name: "发布窗口" }, EXEC);
+  const result = await write.execute(
+    { path: "digest/wiki/发布窗口-2026-12.md", content: "# 发布窗口\n\n改到周四。", name: "发布窗口", supersedes: "digest/发布窗口" },
+    EXEC,
+  );
+  assert.match(result, /Marked digest\/wiki\/发布窗口\.md as superseded/);
+  assert.match(
+    await write.execute({ path: "digest/wiki/b.md", content: "x", supersedes: "daily/2026-11-01.txt" }, EXEC),
+    /Error: supersedes must point at a \.md memory node\./,
+  );
+});
+
+it("an ambiguous bare name lists the candidates instead of guessing", async () => {
+  const { tools } = await plugin();
+  const write = tools.find((tool: any) => tool.name === "memory_write");
+  await write.execute({ path: "daily/2026-11-01/端口.md", content: "端口 8080。", name: "端口" }, EXEC);
+  await write.execute({ path: "digest/wiki/端口.md", content: "端口 3000。", name: "端口" }, EXEC);
+  const result = await write.execute({ path: "digest/wiki/端口-2026-12.md", content: "端口 4000。", supersedes: "端口" }, EXEC);
+  assert.match(result, /Error: supersedes target is ambiguous: 端口 matches daily\/2026-11-01\/端口\.md, digest\/wiki\/端口\.md/);
+  assert.match(await write.execute({ path: "digest/wiki/端口-2026-12.md", content: "端口 4000。", supersedes: "daily/端口" }, EXEC), /Marked daily\/2026-11-01\/端口\.md/);
+});
+
+it("a name nobody carries is refused with the full-path hint", async () => {
+  const { tools } = await plugin();
+  const write = tools.find((tool: any) => tool.name === "memory_write");
+  assert.match(
+    await write.execute({ path: "digest/wiki/a.md", content: "x", supersedes: "不存在" }, EXEC),
+    /Error: supersedes target not found: 不存在 — pass the full path \(digest\/… or daily\/…\)/,
+  );
+});

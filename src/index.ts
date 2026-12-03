@@ -22,12 +22,14 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { PathLocks } from "./atomic.ts";
-import { Capture, dateKey, excerpt } from "./capture.ts";
+import { buildBrief } from "./brief.ts";
+import { Capture, dateKey, excerpt, shortHash } from "./capture.ts";
 import type { Turn } from "./capture.ts";
 import { ConflictLog } from "./conflict.ts";
 import { buildDreamMaterial, dreamPrompt } from "./dream.ts";
 import { DreamQueue } from "./dream-queue.ts";
 import { DEFAULT_CRON, DreamTaskStore } from "./dream-task.ts";
+import { writeRepresentation } from "./links.ts";
 import { renderNode, upsertFrontmatter } from "./markdown.ts";
 import { describeNextRun } from "./schedule.ts";
 import { stampScope } from "./scope.ts";
@@ -35,6 +37,11 @@ import { MemoryStore } from "./store.ts";
 import type { SearchHit } from "./store.ts";
 import { applySettings, loadSettings, saveSettings } from "./settings.ts";
 import { buildStatus, normalizeKind } from "./status.ts";
+import { SOURCE, TurnCapture, textOf, textOfRecord } from "./turns.ts";
+
+// The event → turn extraction lives beside the turn buffer that consumes it;
+// tests and tool authors keep importing it from the plugin entry.
+export { turnFromEvent } from "./turns.ts";
 
 /**
  * The Host surface this plugin actually touches, as a structural type.
@@ -144,6 +151,8 @@ export const Config = await (async () => {
       dreamCron: z.string().default("0 23 * * *"),
       dreamTimeZone: z.string().default(""),
       dreamTitle: z.string().default("记忆整理"),
+      briefEnabled: z.boolean().default(false),
+      briefBudget: z.number().step(1).min(200).max(4000).default(900),
     });
   } catch {
     return undefined;
@@ -275,7 +284,6 @@ export const inject = ["agents", "sessions", "tools"];
 //     name: dsh-reme-lite
 //     config: { dreamEnabled: true, dreamCron: "0 23 * * *" }
 
-const SOURCE = "node-memory";
 /** Marker inside the reminder prompt, so our rows are recognizable in the Host catalog. */
 const DREAM_MARKER = "[[node-memory:dream]]";
 const TICK_MS = 30_000;
@@ -288,6 +296,9 @@ const CONFLICT_EXCERPT_CHARS = 200;
  * received it would consolidate the same days within seconds of each other.
  */
 const DREAM_CLAIM_TTL_MS = 5 * 60_000;
+
+/** Sessions whose brief hash the process remembers, newest kept. */
+const BRIEF_SEEN_CAP = 200;
 
 export interface MemoryConfig {
   workspace: string;
@@ -311,6 +322,10 @@ export interface MemoryConfig {
   dreamCron: string;
   dreamTimeZone: string | null;
   dreamTitle: string;
+  /** Opt-in session-start brief; off is the default and on is an experiment. */
+  briefEnabled: boolean;
+  /** Character budget for the whole brief, title and headings included. */
+  briefBudget: number;
 }
 
 /**
@@ -397,6 +412,8 @@ export function resolveConfig(input: Partial<MemoryConfig> = {}, env: NodeJS.Pro
       0,
       120,
     ),
+    briefEnabled: input.briefEnabled ?? false,
+    briefBudget: clamp(input.briefBudget ?? 900, 200, 4000, 900),
   };
 }
 
@@ -459,6 +476,10 @@ interface Runtime {
   queue: DreamQueue;
   conflicts: ConflictLog;
   config: MemoryConfig;
+  /** Brief text hash per session — dedupes a Host that replays `agent/created`. */
+  briefSeen: Map<string, string>;
+  /** The current index promise, read at call time; a captured one goes stale. */
+  index: () => Promise<unknown>;
 }
 
 type ToolsRuntime = Runtime & { refresh: () => Promise<void> };
@@ -486,6 +507,7 @@ function applyInner(ctx: HostContext, input: Partial<MemoryConfig> = {}): void {
   const locks = new PathLocks();
   const store = new MemoryStore({ root: config.workspace, maxChars: config.maxChars, locks });
   const capture = new Capture({ root: config.workspace, interval: config.captureInterval, locks });
+  const turns = new TurnCapture(capture);
   const tasks = new DreamTaskStore({ root: config.workspace });
   const queue = new DreamQueue({ root: config.workspace });
   const conflicts = new ConflictLog({ root: config.workspace });
@@ -495,7 +517,17 @@ function applyInner(ctx: HostContext, input: Partial<MemoryConfig> = {}): void {
     ctx.logger?.warn?.(`[${SOURCE}] initial index failed: ${describe(error)}`);
   });
 
-  const runtime: Runtime = { ctx, store, capture, tasks, queue, conflicts, config };
+  const runtime: Runtime = {
+    ctx,
+    store,
+    capture,
+    tasks,
+    queue,
+    conflicts,
+    config,
+    briefSeen: new Map<string, string>(),
+    index: () => ready,
+  };
 
   // Settings the user changed from the page outrank the mount config. Loading
   // is async, so the merge is a small promise the routes and tools await.
@@ -518,7 +550,9 @@ function applyInner(ctx: HostContext, input: Partial<MemoryConfig> = {}): void {
   ctx.effect(() => {
     void ready;
     return () => {
-      void capture.flushAll().catch(() => {});
+      // Through the turn buffer, so the reply staged for the turn in flight is
+      // settled before the projection drains underneath it.
+      void turns.flushAll().catch(() => {});
     };
   }, "nodeMemory.lifecycle()");
 
@@ -560,19 +594,25 @@ function applyInner(ctx: HostContext, input: Partial<MemoryConfig> = {}): void {
   ctx.on("session/event", ((session: SessionLike, event: unknown) => {
     if (!config.captureEnabled) return;
     if (config.rootAgentsOnly && session.header?.origin === "subagent") return;
-    const turn = turnFromEvent(event);
-    if (!turn) {
-      const type = textOfRecord(event)?.type;
-      if (env.debug && typeof type === "string" && type && !warned.has(type)) {
-        warned.add(type);
-        ctx.logger?.info?.(`[${SOURCE}] unrecognized session event: ${type}`);
-      }
-      return;
-    }
     const sessionId = session.header?.id ?? session.id ?? "unknown";
-    void capture.record(sessionId, turn).catch((error: unknown) => {
+    void turns.ingest(sessionId, event).catch((error: unknown) => {
       ctx.logger?.warn?.(`[${SOURCE}] capture failed: ${describe(error)}`);
     });
+    // Message and turn events are the capture path's whole diet; anything else
+    // is worth one debug line per type, and only when someone is debugging.
+    const type = textOfRecord(event)?.type;
+    if (
+      env.debug &&
+      typeof type === "string" &&
+      type &&
+      !warned.has(type) &&
+      !type.startsWith("user/") &&
+      !type.startsWith("assistant/") &&
+      !type.startsWith("turn/")
+    ) {
+      warned.add(type);
+      ctx.logger?.info?.(`[${SOURCE}] unrecognized session event: ${type}`);
+    }
   }) as (...args: never[]) => void);
 
   ctx.on("loader/volatile-update", (() => {
@@ -587,17 +627,12 @@ function applyInner(ctx: HostContext, input: Partial<MemoryConfig> = {}): void {
 
 const env = { debug: Boolean(process.env.DSH_MEMORY_DEBUG) };
 
-/** Narrow an unknown value to a record without asserting anything about its shape. */
-function textOfRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
-
 /**
  * Guidance, self-healing rebind, and queue drain — everything a fresh session
  * needs from the memory system.
  */
 async function onSessionStart(runtime: Runtime, agent: AgentLike): Promise<void> {
-  const { ctx, config, tasks, queue } = runtime;
+  const { ctx, config, store, tasks, queue, briefSeen } = runtime;
 
   if (agent.inject) {
     if (!hasGuidance(agent.session, agent.inbox?.nextStep)) {
@@ -607,6 +642,32 @@ async function onSessionStart(runtime: Runtime, agent: AgentLike): Promise<void>
           source: { kind: SOURCE, form: "instructions" },
         }),
       );
+    }
+    // The brief is opt-in and content-addressed per session: however often the
+    // Host replays `agent/created`, the same text lands once. It shares the
+    // guidance's source form but not its dedup — hasGuidance answers "has the
+    // session seen our instructions", which must not swallow a brief the
+    // process has not built yet.
+    if (config.briefEnabled) {
+      await runtime.index(); // the brief reads the index, so it must be built
+      const sessionId = agent.session?.header?.id ?? agent.session?.id ?? "unknown";
+      const brief = buildBrief(store, { language: config.language, budget: config.briefBudget });
+      const hash = shortHash(brief);
+      if (briefSeen.get(sessionId) !== hash) {
+        // A long-lived host creates sessions without end; the dedupe table is
+        // bounded so it cannot grow with them. Insertion order is eviction
+        // order — the oldest entry is exactly the one least likely to return.
+        if (briefSeen.size >= BRIEF_SEEN_CAP && !briefSeen.has(sessionId)) {
+          briefSeen.delete(briefSeen.keys().next().value ?? sessionId);
+        }
+        briefSeen.set(sessionId, hash);
+        agent.inject(
+          createUserMessage({
+            content: [{ type: "text", text: brief }],
+            source: { kind: SOURCE, form: "instructions" },
+          }),
+        );
+      }
     }
     const pending = await queue.size();
     if (pending > 0) {
@@ -752,6 +813,9 @@ function registerRoutes(
     const state = await runtime.tasks.load();
     const status = await buildStatus({
       root: runtime.config.workspace,
+      // The digest health numbers are graph-derived, so the status route hands
+      // over the live index instead of re-deriving anything here.
+      store: runtime.store,
       task: {
         enabled: runtime.config.dreamEnabled,
         recordEnabled: state.enabled,
@@ -783,6 +847,8 @@ function registerRoutes(
         dreamEnabled: runtime.config.dreamEnabled,
         dreamCron: runtime.config.dreamCron,
         dreamTimeZone: runtime.config.dreamTimeZone,
+        briefEnabled: runtime.config.briefEnabled,
+        briefBudget: runtime.config.briefBudget,
       },
     };
   };
@@ -1017,29 +1083,66 @@ async function tickFallback(runtime: Runtime): Promise<void> {
 }
 
 /**
- * Validate a `supersedes` target before the correcting write happens. Returns
- * a one-line error for the caller, or null when the target can be marked.
+ * Resolve a `supersedes` target before the correcting write happens, so the
+ * agent face accepts what the MCP face accepts (tooling-req #97/#105): a full
+ * path (`digest/wiki/x.md`), a scoped name (`digest/x`, `daily/x`), or a bare
+ * name (`x`) that has exactly one match under daily/ and digest/. A name with
+ * zero or several matches is refused with the candidates listed — never a
+ * guess, because a wrong supersede retires somebody's live note.
+ * Returns the resolved workspace path, or a one-line error for the caller.
  */
-async function checkSupersedes(store: MemoryStore, target: string, newPath: string): Promise<string | null> {
-  if (!/^(daily|digest)\//.test(target)) {
-    return "Error: supersedes must start with daily/ or digest/.";
+async function resolveSupersedes(
+  store: MemoryStore,
+  target: string,
+  newPath: string,
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+  if (/\.\.|^\//.test(target)) {
+    return { ok: false, error: `Error: supersedes path escapes the memory workspace: ${target}` };
   }
-  if (!/\.(md|markdown)$/i.test(target)) {
-    return "Error: supersedes must point at a .md memory node.";
+  const fail = (error: string) => ({ ok: false as const, error });
+  let resolved = target;
+  if (target.includes("/") && !/^(daily|digest)\//.test(target)) {
+    // A path-shaped target that does not live under the memory layers is not a
+    // name to search for — it is a mistake, and saying so beats "not found".
+    return fail("Error: supersedes must start with daily/ or digest/.");
   }
-  if (target === newPath) {
-    return "Error: supersedes must differ from the path being written.";
+  if (!/^(daily|digest)\/.+\.(md|markdown)$/i.test(target)) {
+    // Not a full path: a scoped or bare node name. Match on the file name and
+    // on the frontmatter `name`, within the given directory when one is given.
+    const scoped = /^(daily|digest)\//.exec(target);
+    const given = scoped ? target.slice(scoped[0].length) : target;
+    if (/\.[^./\s]+$/.test(given) && !/\.(md|markdown)$/i.test(given)) {
+      return fail("Error: supersedes must point at a .md memory node.");
+    }
+    const dir = scoped?.[1] ?? null;
+    const name = (scoped ? target.slice(dir!.length + 1) : target).replace(/\.(md|markdown)$/i, "").trim();
+    if (!name) return fail("Error: supersedes names a node but the name is empty.");
+    const base = `${name}.md`;
+    const hits = store.files
+      .filter((file) => (dir === null || file.relPath.startsWith(`${dir}/`)))
+      .filter((file) => file.relPath.split("/").pop() === base || file.front.name === name)
+      .map((file) => file.relPath);
+    if (hits.length === 0) {
+      return fail(`Error: supersedes target not found: ${target} — pass the full path (digest/… or daily/…)`);
+    }
+    if (hits.length > 1) {
+      return fail(`Error: supersedes target is ambiguous: ${target} matches ${hits.join(", ")} — pass the full path`);
+    }
+    resolved = hits[0]!;
+  } else {
+    try {
+      store.resolveInside(target);
+    } catch {
+      return fail(`Error: supersedes path escapes the memory workspace: ${target}`);
+    }
   }
-  try {
-    store.resolveInside(target);
-  } catch {
-    return `Error: supersedes path escapes the memory workspace: ${target}`;
+  if (resolved === newPath) {
+    return fail("Error: supersedes must differ from the path being written.");
   }
-  const existing = await store.read(target).catch(() => null);
-  if (existing === null) {
-    return `Error: supersedes target does not exist: ${target}`;
+  if (store.files.every((file) => file.relPath !== resolved)) {
+    return fail(`Error: supersedes target does not exist: ${resolved}`);
   }
-  return null;
+  return { ok: true, path: resolved };
 }
 
 function registerTools(ctx: HostContext, runtime: ToolsRuntime): () => void {
@@ -1158,8 +1261,12 @@ function registerTools(ctx: HostContext, runtime: ToolsRuntime): () => void {
       room: { type: "string", description: "Team-room label; empty means the whole team." },
       supersedes: {
         type: "string",
-        description:
-          "Path of the node this write corrects. It keeps its text and gains status: superseded; retrieval hides it unless include_superseded is set.",
+        description: [
+          "The existing node this one corrects. Accepted forms: full path (digest/wiki/x.md),",
+          "scoped name (digest/x, daily/x), or bare name (x) when exactly one node matches —",
+          "zero or several matches is an error listing the candidates. The old node keeps its body",
+          "and gains status: superseded; it leaves default retrieval but stays history.",
+        ].join(" "),
       },
     },
     async execute(args, exec) {
@@ -1173,11 +1280,12 @@ function registerTools(ctx: HostContext, runtime: ToolsRuntime): () => void {
       if (!body.trim()) return "Error: content cannot be empty.";
       // Corrections are validated before anything is written: a typo in the
       // target must not leave a node pointing at nothing.
-      const supersedes =
+      let supersedes =
         typeof args.supersedes === "string" ? args.supersedes.trim().replace(/\\/g, "/") : "";
       if (supersedes) {
-        const problem = await checkSupersedes(store, supersedes, normalizedPath);
-        if (problem) return problem;
+        const resolvedTarget = await resolveSupersedes(store, supersedes, normalizedPath);
+        if (!resolvedTarget.ok) return resolvedTarget.error;
+        supersedes = resolvedTarget.path; // the chain records the full path, whatever form the caller used
       }
       // daily/ keeps the writer's tentative judgment out of teammates' default
       // retrieval; digest/ is the curated team layer. The private default only
@@ -1324,6 +1432,9 @@ function registerTools(ctx: HostContext, runtime: ToolsRuntime): () => void {
           });
         }
       }
+      // Freshen the derived pages first, so the material's dangling links and
+      // duplicate pairs describe the workspace as it stands right now.
+      await writeRepresentation(store);
       // The claim is written after the bookkeeping it describes, and only by a
       // call that did the work — otherwise a read-only fetch would silence the
       // next agent who answers the nag.
@@ -1397,6 +1508,9 @@ function registerTools(ctx: HostContext, runtime: ToolsRuntime): () => void {
 
       if (action === "run_now") {
         await refresh();
+        // Same contract as memory_dream: the representation refreshes before
+        // the material reads it.
+        await writeRepresentation(store);
         const material = await buildDreamMaterial({ store, pendingTurns: capture.pending, language: config.language });
         return dreamPrompt(material);
       }
@@ -1463,54 +1577,6 @@ export function formatEvidence(hits: SearchHit[]): string {
     out += `${out ? "\n\n" : ""}${block}`;
   }
   return out || "No relevant memory found.";
-}
-
-/**
- * Extract a capturable turn from a session event, tolerating payload shapes.
- */
-export function turnFromEvent(event: unknown): Turn | null {
-  const record = textOfRecord(event);
-  const type = typeof record?.type === "string" ? record.type : "";
-  const role: Turn["role"] | null = type.startsWith("user/")
-    ? "user"
-    : type.startsWith("assistant/")
-      ? "assistant"
-      : null;
-  if (!role) return null;
-  const data = textOfRecord(record?.data) ?? {};
-  // `user/message` carries the message directly; `assistant/message` wraps it in
-  // `data.message` and puts the raw stream in `data.stream`. Getting this wrong
-  // silently captures nothing, which is worse than crashing.
-  const message = role === "assistant" ? (textOfRecord(data.message) ?? data) : data;
-  const messageSource = textOfRecord(message.source);
-  if (messageSource?.kind === SOURCE) return null;
-  if (messageSource?.plugin === SOURCE) return null;
-  const text = textOf(message);
-  if (!text) return null;
-  const eventTime = record?.time;
-  const messageTime = message.time;
-  const at =
-    typeof eventTime === "string"
-      ? eventTime
-      : typeof messageTime === "string"
-        ? messageTime
-        : new Date().toISOString();
-  return { role, text, at };
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function textOf(data: any): string {
-  if (typeof data?.text === "string") return data.text;
-  const content = data?.content;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .filter((part) => part && (part.type === "text" || typeof part.text === "string"))
-      .map((part) => String(part.text ?? ""))
-      .join("")
-      .trim();
-  }
-  return "";
 }
 
 export function hasGuidance(session: unknown, pending: readonly unknown[] = []): boolean {

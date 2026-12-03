@@ -47,6 +47,17 @@ const DICT = {
     langReadOnly: "语言在「插件」页的配置卡里修改（此处只读）。",
     lastRun: "上次整理",
     never: "从未",
+    // Session brief (opt-in): switch, and the budget input beside it.
+    briefOn: "会话简报：开",
+    briefOff: "会话简报：关",
+    briefHint: "会话简报：读到状态前开关不可用（默认关）。",
+    briefBudgetUnit: "字符",
+    // Knowledge-base health line; the templates own the word order.
+    kbHead: "知识库：{n} 节点",
+    kbChars: "{c} 字符",
+    kbDangling: "断链 {n}",
+    kbOrphans: "孤儿 {n}",
+    kbNearDuplicates: "疑似重复 {n}",
   },
   en: {
     title: "Memory",
@@ -70,8 +81,31 @@ const DICT = {
     langReadOnly: "Change the language in the Plugins config card (read-only here).",
     lastRun: "last consolidation",
     never: "never",
+    // Session brief (opt-in): switch, and the budget input beside it.
+    briefOn: "Session brief: on",
+    briefOff: "Session brief: off",
+    briefHint: "Session brief: the switch is unavailable until status loads (off by default).",
+    briefBudgetUnit: "chars",
+    // Knowledge-base health line; the templates own the word order.
+    kbHead: "Knowledge base: {n} nodes",
+    kbChars: "{c} chars",
+    kbDangling: "{n} dangling",
+    kbOrphans: "{n} orphans",
+    kbNearDuplicates: "{n} near-duplicates",
   },
 };
+
+/** Brief budget bounds; the Host clamps the same range server-side. */
+export const BRIEF_BUDGET_MIN = 200;
+export const BRIEF_BUDGET_MAX = 4000;
+const BRIEF_BUDGET_DEFAULT = 900;
+
+/** Whole characters within [min, max]; anything unreadable falls back. Pure, so tests pin it. */
+export function clampBudget(value: unknown, fallback: number): number {
+  const parsed = Math.round(Number(value));
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(BRIEF_BUDGET_MAX, Math.max(BRIEF_BUDGET_MIN, parsed));
+}
 
 const style: Record<string, React.CSSProperties> = {
   root: { display: "flex", flexDirection: "column", gap: "14px", padding: "4px 0" },
@@ -84,6 +118,7 @@ const style: Record<string, React.CSSProperties> = {
   swatch: { width: "10px", height: "10px", borderRadius: "2px", display: "inline-block", marginRight: "5px" },
   key: { opacity: 0.65 },
   select: { fontSize: "12px", padding: "2px 6px", borderRadius: "4px", background: "transparent", color: "inherit", border: "1px solid rgba(127,127,127,0.35)" },
+  number: { fontSize: "12px", padding: "2px 6px", width: "72px", borderRadius: "4px", background: "transparent", color: "inherit", border: "1px solid rgba(127,127,127,0.35)" },
 };
 
 function dayKey(date: string): string {
@@ -138,6 +173,57 @@ export function heatmapColumns(days: DayEntry[] | null | undefined, weeks: numbe
 }
 
 type Translate = (k: string) => string;
+
+/**
+ * DICT templates own the word order, so a number is spliced in by placeholder
+ * instead of concatenated by the caller.
+ */
+function fill(template: string, values: Record<string, string>): string {
+  return template.replace(/\{(\w+)\}/g, (placeholder: string) => {
+    const value = values[placeholder.slice(1, -1)];
+    return value === undefined ? placeholder : value;
+  });
+}
+
+/** Body size for the health line: 128400 reads as "128k", 940 stays itself. */
+function charsText(chars: number): string {
+  return chars >= 1000 ? `${Math.round(chars / 1000)}k` : String(chars);
+}
+
+/**
+ * One line of knowledge-base health, e.g.
+ * `知识库：34 节点 / 128k 字符 · 断链 3 · 孤儿 5 · 疑似重复 2 · 上次整理 11-08`.
+ * Pure, so it is testable against the built bundle. An old Host that serves no
+ * `digest` segment (or one without `nodes`) yields null and the line is simply
+ * not rendered; a metric the Host could not compute is skipped rather than
+ * shown as zero — absent and zero mean different things.
+ */
+export function healthLine(digest: unknown, t: Translate): string | null {
+  if (!digest || typeof digest !== "object") return null;
+  const segment = digest as Record<string, unknown>;
+  const count = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  const nodes = count(segment.nodes);
+  if (nodes === null) return null;
+
+  let head = fill(t("kbHead"), { n: String(nodes) });
+  const chars = count(segment.chars);
+  if (chars !== null) head += ` / ${fill(t("kbChars"), { c: charsText(chars) })}`;
+
+  const parts: string[] = [head];
+  const metric = (value: unknown, key: string): void => {
+    const n = count(value);
+    if (n !== null) parts.push(fill(t(key), { n: String(n) }));
+  };
+  metric(segment.danglingLinks, "kbDangling");
+  metric(segment.orphanNodes, "kbOrphans");
+  metric(segment.nearDuplicates, "kbNearDuplicates");
+  const lastDreamAt = typeof segment.lastDreamAt === "string" && segment.lastDreamAt
+    ? String(segment.lastDreamAt).slice(5, 10)
+    : null;
+  if (lastDreamAt) parts.push(`${t("lastRun")} ${lastDreamAt}`);
+  return parts.join(" · ");
+}
 
 export function Heatmap(props: { columns: HeatCell[][]; t: Translate }) {
   const t = props.t;
@@ -235,6 +321,8 @@ export function MemorySection(props: { t: Translate }) {
   const task = status && status.task ? status.task : null;
   const language = (settings && settings.language) || "auto";
   const enabled = settings && typeof settings.dreamEnabled === "boolean" ? settings.dreamEnabled : null;
+  const briefEnabled = settings && typeof settings.briefEnabled === "boolean" ? settings.briefEnabled : null;
+  const briefBudget = settings && Number.isFinite(Number(settings.briefBudget)) ? Number(settings.briefBudget) : null;
   const children: React.ReactNode[] = [];
 
   children.push(
@@ -272,6 +360,39 @@ export function MemorySection(props: { t: Translate }) {
     ),
   );
 
+  // One row owns both brief settings: the opt-in switch and the character
+  // budget it injects with. Off is the default — the row only mirrors what the
+  // Host reports, and the budget clamps to the same range the Host enforces.
+  children.push(
+    React.createElement(
+      "label",
+      { key: "brief", style: { ...style.row, cursor: "pointer" } },
+      React.createElement("input", {
+        type: "checkbox",
+        checked: briefEnabled === true,
+        disabled: busy || briefEnabled === null,
+        onChange: (event: React.ChangeEvent<HTMLInputElement>) => update({ briefEnabled: event.target.checked }),
+      }),
+      React.createElement(
+        "span",
+        null,
+        briefEnabled === null ? t("briefHint") : briefEnabled ? t("briefOn") : t("briefOff"),
+      ),
+      React.createElement("input", {
+        type: "number",
+        min: BRIEF_BUDGET_MIN,
+        max: BRIEF_BUDGET_MAX,
+        step: 1,
+        value: briefBudget === null ? "" : briefBudget,
+        disabled: busy || briefBudget === null,
+        style: style.number,
+        onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+          update({ briefBudget: clampBudget(event.target.value, briefBudget ?? BRIEF_BUDGET_DEFAULT) }),
+      }),
+      React.createElement("span", { style: style.key }, t("briefBudgetUnit")),
+    ),
+  );
+
   if (failed) {
     children.push(React.createElement("p", { key: "fail", style: style.hint }, t("failed")));
   } else if (!status) {
@@ -297,6 +418,10 @@ export function MemorySection(props: { t: Translate }) {
         `${t("workspace")}: ${status.workspace}`,
       ),
     );
+    // Health sits above the heatmap: bloat and broken links are the "why" the
+    // calendar cannot show. An old Host without a digest segment adds no row.
+    const health = healthLine(status.digest, t);
+    if (health) children.push(React.createElement("p", { key: "health", style: style.hint }, health));
     children.push(
       React.createElement(Heatmap, { key: "heat", columns: heatmapColumns(status.days, WEEKS, new Date()), t }),
     );

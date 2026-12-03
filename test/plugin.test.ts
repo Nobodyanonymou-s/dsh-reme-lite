@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it } from "vitest";
 
 import { apply, createUserMessage, hasGuidance, name, resolveLanguage, toJsonSchema, turnFromEvent } from "../src/index.ts";
@@ -254,6 +254,7 @@ it("turns are captured, plugin messages are not", async () => {
   await settle();
 
   const session = { id: "session-3", header: { id: "session-3" } };
+  ctx.emit("session/event", session, { type: "turn/start", data: { turn: 1 } });
   ctx.emit("session/event", session, {
     type: "user/message",
     data: { content: [{ type: "text", text: "部署窗口是周五下午四点" }] },
@@ -261,9 +262,15 @@ it("turns are captured, plugin messages are not", async () => {
   });
   ctx.emit("session/event", session, {
     type: "assistant/message",
-    data: { message: { content: [{ type: "text", text: "记下了" }] } },
+    data: { turn: 1, step: 1, message: { content: [{ type: "text", text: "我先看一下配置" }] } },
+    time: new Date("2026-10-25T02:00:30Z").toISOString(),
+  });
+  ctx.emit("session/event", session, {
+    type: "assistant/message",
+    data: { turn: 1, step: 2, message: { content: [{ type: "text", text: "记下了" }] } },
     time: new Date("2026-10-25T02:01:00Z").toISOString(),
   });
+  ctx.emit("session/event", session, { type: "turn/end", data: { turn: 1, reason: "stop" } });
   ctx.emit("session/event", session, {
     type: "user/message",
     data: {
@@ -281,7 +288,21 @@ it("turns are captured, plugin messages are not", async () => {
   const text = await readFile(join(dir, written), "utf8");
   assert.match(text, /部署窗口是周五下午四点/);
   assert.match(text, /记下了/, "assistant text lives under data.message");
+  assert.match(text, /我先看一下配置/, "the transcript keeps mid-turn narration");
   assert.doesNotMatch(text, /插件注入的守则/);
+
+  // The daily page is the salient slice: the user's words and the turn's final
+  // reply, nothing else.
+  const dailyDir = join(root, "daily");
+  const pages = await readdir(dailyDir);
+  assert.equal(pages.length, 1);
+  const page = pages[0];
+  assert.ok(page, "one daily page was written");
+  const daily = await readFile(join(dailyDir, page), "utf8");
+  assert.match(daily, /\*\*user\*\*: 部署窗口是周五下午四点/);
+  assert.match(daily, /\*\*assistant\*\*: 记下了/);
+  assert.doesNotMatch(daily, /我先看一下配置/, "mid-turn narration stays off the page");
+  assert.doesNotMatch(daily, /插件注入的守则/);
 });
 
 it("memory_search returns line-ranged evidence for written nodes", async () => {
@@ -406,14 +427,14 @@ it("turnFromEvent handles both message envelopes", () => {
     data: { content: [{ type: "text", text: "问" }] },
     time: "2026-10-25T00:00:00.000Z",
   });
-  assert.deepEqual(user, { role: "user", text: "问", at: "2026-10-25T00:00:00.000Z" });
+  assert.deepEqual(user, { role: "user", text: "问", at: "2026-10-25T00:00:00.000Z", sourceKind: null });
 
   const assistant = turnFromEvent({
     type: "assistant/message",
     data: { message: { content: [{ type: "text", text: "答" }] }, stream: [] },
     time: "2026-10-25T00:00:01.000Z",
   });
-  assert.deepEqual(assistant, { role: "assistant", text: "答", at: "2026-10-25T00:00:01.000Z" });
+  assert.deepEqual(assistant, { role: "assistant", text: "答", at: "2026-10-25T00:00:01.000Z", sourceKind: null });
 });
 
 it("working language follows the system unless pinned", () => {
@@ -1001,4 +1022,357 @@ it("memory_schedule names the executor and the last execution", async () => {
     .find((item: any) => item.name === "memory_schedule")
     .execute({ action: "status" }, { agent: fakeAgent("session-open", []) });
   assert.match(open, /executor: any/);
+});
+
+// --- the opt-in session brief (issue 05) -------------------------------------
+
+/**
+ * Write a memory node straight to disk, frontmatter included — the shape a
+ * dream run would leave behind, without going through the tool.
+ */
+async function writeNode(root: string, relPath: string, front: Record<string, string>, body: string): Promise<void> {
+  const lines = ["---", ...Object.entries(front).map(([key, value]) => `${key}: ${value}`), "---", "", body, ""];
+  const absolute = join(root, relPath);
+  await mkdir(dirname(absolute), { recursive: true });
+  await writeFile(absolute, lines.join("\n"), "utf8");
+}
+
+/**
+ * A small but complete digest for the brief tests: a notable wiki node, a
+ * user-declared personal node citing its source, a conflict node that carries
+ * `supersedes`, the lesson page — and a daily page holding an assistant aside
+ * that must never reach the brief by any route.
+ */
+async function briefWorkspace(): Promise<string> {
+  const root = await workspace();
+  await writeNode(
+    root,
+    "digest/wiki/发布流程.md",
+    { name: "发布流程", description: "每周五下午四点发版", updated: "2026-11-08", kind: "notable" },
+    "发布窗口是周五下午四点，回滚先切流量。",
+  );
+  await writeNode(
+    root,
+    "digest/personal/协作文风.md",
+    { name: "协作文风", description: "回复先结论后细节", updated: "2026-11-07", kind: "user-declared" },
+    "用户明确要求：先结论后细节。来源：[[daily/2026-11-07]]",
+  );
+  await writeNode(
+    root,
+    "digest/wiki/部署端口.md",
+    {
+      name: "部署端口",
+      description: "部署端口原记 8080，现已改 3000",
+      updated: "2026-11-09",
+      kind: "conflict",
+      supersedes: "digest/wiki/旧端口.md",
+    },
+    "端口以 3000 为准。",
+  );
+  await writeNode(root, "digest/self/操作教训.md", { name: "操作教训", updated: "2026-11-06" }, "# 操作教训\n\n先回滚再排查，不要现场调参。");
+  await writeNode(
+    root,
+    "daily/2026-11-09.md",
+    { name: "2026-11-09", description: "auto-captured conversation notes" },
+    "<!-- notes:auto -->\n- 10:00 **user**: 提到菲比斯计划\n- 10:05 **assistant**: 我先查一下克罗诺配置\n<!-- /notes:auto -->",
+  );
+  return root;
+}
+
+/** One section's rows out of a rendered brief — assertions target the section, not the whole text. */
+function sectionOf(brief: string, heading: string): string {
+  return brief.match(new RegExp(`## ${heading}\\n([\\s\\S]*?)(?=\\n\\n## |$)`))?.[1]?.trim() ?? "";
+}
+
+/**
+ * A personal-heavy digest for the selection tests: one old user-declared
+ * preference plus three newer personal nodes (a conflict and two notables,
+ * each citing a source). Under recency the newer asides evict the preference
+ * — the 0.5.1 failure a real workspace probe caught; under kind-first
+ * selection the preference holds its slot and the newest notable misses out.
+ * No node carries `supersedes`, so the superseded section must stay empty.
+ */
+async function briefPreferenceWorkspace(): Promise<string> {
+  const root = await workspace();
+  await writeNode(
+    root,
+    "digest/personal/饮食偏好.md",
+    {
+      name: "饮食偏好",
+      description: "他自述的饮食偏好：猪鸡牛等肉类、绿叶菜、土豆番茄，忌大蒜；减脂周期 10-20 至 12-31",
+      updated: "2026-11-02",
+      kind: "user-declared",
+    },
+    "忌大蒜，减脂周期至 12-31。来源：[[daily/2026-11-02]]",
+  );
+  await writeNode(
+    root,
+    "digest/personal/工作区布局.md",
+    {
+      name: "工作区布局",
+      description: "项目根只放项目目录与四个抽屉，散文件一律不进根，工具路径按抽屉归位",
+      updated: "2026-11-10",
+      kind: "conflict",
+    },
+    "根目录约定以抽屉结构为准。来源：[[digest/wiki/工作区约定]]",
+  );
+  await writeNode(
+    root,
+    "digest/personal/造工具方式.md",
+    {
+      name: "造工具方式",
+      description: "造工具先写一次性脚本跑通流程，再决定是否沉淀为可复用工具",
+      updated: "2026-11-09",
+      kind: "notable",
+    },
+    "先脚本后工具。来源：[[daily/2026-11-09]]",
+  );
+  await writeNode(
+    root,
+    "digest/personal/记忆建模.md",
+    {
+      name: "记忆建模",
+      description: "记忆条目写触发条件而非一律谨慎",
+      updated: "2026-11-08",
+      kind: "notable",
+    },
+    "写触发条件不写告诫。来源：[[daily/2026-11-08]]",
+  );
+  await writeNode(root, "digest/self/操作教训.md", { name: "操作教训", updated: "2026-11-06" }, "# 操作教训\n\n先回滚再排查，不要现场调参。");
+  return root;
+}
+
+it("without briefEnabled a fresh session gets guidance only — no brief", async () => {
+  const root = await briefWorkspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-off", injected) });
+  await settle();
+
+  assert.equal(injected.length, 1, "guidance only, even though digest content exists");
+  assert.match(injected[0].content[0].text, /长期记忆/);
+  assert.doesNotMatch(injected[0].content[0].text, /会话简报/);
+});
+
+it("briefEnabled injects a five-section brief after the guidance", async () => {
+  const root = await briefWorkspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, briefBudget: 2000, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-on", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2, "guidance first, brief second");
+  assert.equal(injected[1].source.kind, "node-memory");
+  assert.equal(injected[1].source.form, "instructions", "the brief shares the guidance's source form");
+
+  const brief = injected[1].content[0].text;
+  assert.match(brief, /^# 会话简报$/m);
+  assert.equal((brief.match(/^## /gm) ?? []).length, 5, "the five fixed sections");
+  assert.ok(brief.length <= 2000, `within the budget, got ${brief.length}`);
+
+  assert.match(brief, /## 当前状态/);
+  // No role label: until a decision kind exists, one would mislabel every
+  // recent update as a decision — and a wrong label rides into every session.
+  assert.match(brief, /- 部署端口原记 8080，现已改 3000（digest\/wiki\/部署端口\.md，2026-11-09）/);
+  assert.match(brief, /- 每周五下午四点发版（digest\/wiki\/发布流程\.md，2026-11-08）/);
+  assert.match(brief, /## 关于你/);
+  assert.match(brief, /回复先结论后细节（digest\/personal\/协作文风\.md，2026-11-07）/);
+  assert.match(brief, /## 已推翻的/);
+  assert.match(brief, /- 部署端口原记 8080，现已改 3000（digest\/wiki\/部署端口\.md，2026-11-09）/);
+  assert.match(brief, /## 待验证的\n（无）/);
+  assert.match(brief, /## 一个弱点提醒/);
+  assert.match(brief, /先回滚再排查，不要现场调参/);
+
+  assert.doesNotMatch(brief, /菲比斯/, "the daily page never enters the brief");
+  assert.doesNotMatch(brief, /克罗诺/, "the assistant aside never enters the brief");
+});
+
+it("the same brief is not injected twice into one session", async () => {
+  const root = await briefWorkspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, language: "zh" });
+  await settle();
+
+  const session: { id: string; header: { id: string }; events: any[] } = {
+    id: "session-brief-dup",
+    header: { id: "session-brief-dup" },
+    events: [],
+  };
+  const first: any[] = [];
+  ctx.emit("agent/created", {
+    agent: { session, inbox: { nextStep: [] }, inject: (message: unknown) => first.push(message) },
+  });
+  await settle();
+  assert.equal(first.length, 2, "guidance and brief on the first construction");
+
+  // The Host replaying `agent/created` over a resumed session: whatever the
+  // process already injected is in the events, and must not be injected again.
+  session.events = first.map((message) => ({ type: "user/message", data: message }));
+  const second: any[] = [];
+  ctx.emit("agent/created", {
+    agent: { session, inbox: { nextStep: [] }, inject: (message: unknown) => second.push(message) },
+  });
+  await settle();
+  assert.equal(second.length, 0, "guidance and brief alike stay deduped");
+});
+
+it("an over-budget brief drops whole rows and keeps every heading", async () => {
+  const root = await workspace();
+  // Enough bulk that a 300-character budget must eat rows — and the drop
+  // order is by section first: current state sheds its lowest-weight rows,
+  // about you only gives one up when state has hit its one-row floor, and
+  // every section that still has rows keeps at least one.
+  await writeNode(root, "digest/wiki/清单甲.md", { name: "清单甲", description: "清单甲记录了常规巡检的完整步骤与联系人名单供随时查阅", updated: "2026-11-01" }, "常规巡检步骤。");
+  await writeNode(root, "digest/self/操作教训.md", { name: "操作教训", updated: "2026-11-09" }, "# 操作教训\n\n变更窗口内先冻结配置再观察指标，宁可多等一个周期也不要现场调参，历史两次事故都源于现场改动。");
+  await writeNode(root, "digest/personal/偏好甲.md", { name: "偏好甲", description: "用户在例会上明确要求所有回复都先给结论再给细节依据", updated: "2026-11-04", kind: "user-declared" }, "先结论后细节。来源：[[daily/2026-11-04]]");
+  await writeNode(root, "digest/personal/偏好乙.md", { name: "偏好乙", description: "用户强调周五下午不安排发布以免占用复盘时间窗口", updated: "2026-11-05", kind: "user-declared" }, "周五下午不发版。来源：[[daily/2026-11-05]]");
+  await writeNode(root, "digest/personal/偏好丙.md", { name: "偏好丙", description: "用户要求涉及生产环境的操作必须先在预发环境演练一遍", updated: "2026-11-06", kind: "user-declared" }, "生产操作先预发。来源：[[daily/2026-11-06]]");
+  await writeNode(root, "digest/wiki/端口旧值.md", { name: "端口旧值", description: "部署端口原记 8080 与现值不一致本节点记录旧值仅作追溯", updated: "2026-11-07", kind: "conflict" }, "旧端口 8080 已废弃。");
+  await writeNode(root, "digest/wiki/阈值旧值.md", { name: "阈值旧值", description: "告警阈值原记百分之九十现改百分之八十五旧结论不再生效", updated: "2026-11-08", kind: "conflict" }, "旧阈值已废弃。");
+
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, briefBudget: 300, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-budget", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2);
+  const brief = injected[1].content[0].text;
+  assert.ok(brief.length <= 300, `within the 300-char budget, got ${brief.length}`);
+  assert.equal((brief.match(/^## /gm) ?? []).length, 5, "the skeleton never loses a heading");
+  // State goes first: the kindless lesson row, then the older conflict. The
+  // section floor stops the diet there — its newest conflict row survives.
+  assert.doesNotMatch(brief, /digest\/self\/操作教训\.md/, "the lowest-weight state row goes before anything else");
+  assert.doesNotMatch(brief, /端口旧值/, "inside a section the older row goes first, kind aside");
+  assert.match(brief, /告警阈值原记/, "the state floor keeps one row — the newest conflict");
+  // About you is defended: only one row beyond the floor goes, and it goes
+  // whole — never clipped mid-line.
+  assert.doesNotMatch(brief, /例会上明确要求/, "the oldest preference row goes once state has hit its floor");
+  assert.match(brief, /周五下午不安排发布/, "the remaining preference rows hold");
+  // Single-row sections are all floor: the weakness line survives a budget
+  // that once dropped it.
+  assert.match(brief, /变更窗口/, "the weakness line is a one-row section, so the floor keeps it");
+  assert.ok(brief.includes("（无）"), "superseded has no chain in this workspace and reads its placeholder");
+  assert.doesNotMatch(brief, /清单甲/, "rows outside every section stay out entirely");
+});
+
+it("about you ranks kind before recency; superseded stays empty without a chain", async () => {
+  const root = await briefPreferenceWorkspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, briefBudget: 900, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-pref", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2);
+  const brief = injected[1].content[0].text;
+
+  const about = sectionOf(brief, "关于你");
+  // The preference is the oldest candidate here; recency alone would have
+  // filled all three slots with the newer asides, which is what 0.5.1 did on
+  // a real workspace.
+  assert.match(about, /忌大蒜.*饮食偏好\.md，2026-11-02/, "the declared preference holds a slot despite being the oldest");
+  assert.match(about, /工作区布局\.md/, "the personal conflict with a source ranks with it");
+  assert.ok(
+    about.indexOf("工作区布局") < about.indexOf("忌大蒜"),
+    "conflict outranks user-declared, user-declared outranks notable",
+  );
+  assert.doesNotMatch(about, /记忆建模/, "the newest notable is the row that misses out, not the older preference");
+
+  assert.equal(sectionOf(brief, "已推翻的"), "（无）", "no supersedes chain anywhere, so the section stays empty");
+  assert.doesNotMatch(sectionOf(brief, "已推翻的"), /工作区布局/, "a conflict kind alone never lands in superseded");
+});
+
+it("superseded lists a node only when it carries a real supersedes chain", async () => {
+  const root = await briefPreferenceWorkspace();
+  await writeNode(
+    root,
+    "digest/wiki/端口订正.md",
+    {
+      name: "端口订正",
+      description: "部署端口订正为 3000，旧值 8080 作废",
+      updated: "2026-11-11",
+      kind: "conflict",
+      supersedes: "digest/wiki/旧端口.md",
+    },
+    "端口以 3000 为准。",
+  );
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, briefBudget: 900, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-chain", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2);
+  const brief = injected[1].content[0].text;
+
+  const superseded = sectionOf(brief, "已推翻的");
+  assert.match(superseded, /部署端口订正为 3000，旧值 8080 作废（digest\/wiki\/端口订正\.md，2026-11-11）/);
+  // Same kind, no chain: the workspace-layout conflict is a live correction,
+  // so it stays in about you rather than reading as an overturned conclusion.
+  assert.doesNotMatch(superseded, /工作区布局/, "kind: conflict without a chain is not superseded");
+  assert.match(sectionOf(brief, "关于你"), /工作区布局\.md/);
+});
+
+it("a tight budget sheds state rows first and about you keeps the preference", async () => {
+  const root = await briefPreferenceWorkspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, briefBudget: 400, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-floor", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2);
+  const brief = injected[1].content[0].text;
+  assert.ok(brief.length <= 400, `within the 400-char budget, got ${brief.length}`);
+  assert.equal((brief.match(/^## /gm) ?? []).length, 5, "the skeleton never loses a heading");
+  assert.doesNotMatch(brief, /记忆建模/, "the budget eats the quietest state row before anything else");
+  const about = sectionOf(brief, "关于你");
+  assert.match(about, /饮食偏好\.md/, "about you keeps the declared preference once the budget bites");
+  assert.doesNotMatch(about, /^（无）$/, "the section floor keeps about you from emptying out");
+});
+
+it("an empty workspace still yields the five-section placeholder brief", async () => {
+  const root = await workspace();
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, briefEnabled: true, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-empty", injected) });
+  await settle();
+
+  assert.equal(injected.length, 2, "the brief injects even with nothing to say");
+  const brief = injected[1].content[0].text;
+  assert.equal((brief.match(/^## /gm) ?? []).length, 5);
+  assert.equal((brief.match(/（无）/g) ?? []).length, 5, "every section reads its placeholder");
+  assert.ok(brief.length <= 900);
+});
+
+it("a settings.json switch overrides the unset mount config for the brief", async () => {
+  const root = await briefWorkspace();
+  await mkdir(join(root, "metadata"), { recursive: true });
+  await writeFile(join(root, "metadata", "settings.json"), `${JSON.stringify({ briefEnabled: true })}\n`, "utf8");
+  const { ctx } = makeCtx(fakeSchedule());
+  apply(ctx as never, { workspace: root, dreamEnabled: false, language: "zh" });
+  await settle();
+
+  const injected: any[] = [];
+  ctx.emit("agent/created", { agent: fakeAgent("session-brief-saved", injected) });
+  await settle();
+  assert.equal(injected.length, 2, "the page's saved choice wins over an unset mount key");
 });

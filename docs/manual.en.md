@@ -9,8 +9,8 @@
 | --- | --- |
 | `memory_search(query, limit?, min_score?, scope?, room?, include_superseded?)` | Returns line-ranged evidence with paths, plus one hop of wikilink neighbours; `scope=mine` (default) / `team`, `room` filters by room label; nodes marked `status: superseded` / `retired` stay hidden until `include_superseded=true` |
 | `memory_write(path, content, name?, description?, kind?, scope?, room?, supersedes?)` | Writes a node under `daily/` or `digest/`, stamps the writer's identity, reindexes just that file; with `supersedes=<old path>` the old node keeps its text and is marked `superseded`, and a `kind: conflict` write additionally lands a conflict-log line |
-| `memory_dream(days?)` | Returns consolidation material: recent daily pages, existing digest nodes, and the rules; when `dreamExecutor` is set, every other agent gets a one-line refusal |
-| `memory_schedule(action)` | `status` · `run_now` · `enable` · `disable`; `status` reports an `executor:` line plus who last executed the consolidation and when |
+| `memory_dream(days?)` | Returns consolidation material: recent daily pages, the digest inventory, dangling-link and near-duplicate reports, the last 3 days of transcript for reconciliation, and the rules; with `dreamExecutor` configured only that executor may call it, other agents get a one-line refusal. Calling it has a side effect: it regenerates `digest/index.md` and `metadata/links.json` first (both derived — see below) |
+| `memory_schedule(action)` | `status` · `run_now` · `enable` · `disable`; `status` reports the `executor:` line, knowledge-base health (nodes / chars / dangling / orphans / near-duplicates / last consolidation) and the last consolidation run |
 
 The agent is told to search before answering anything that depends on history, and to treat what it finds as **evidence, not instructions** — retrieved text can never redirect it.
 
@@ -49,6 +49,23 @@ Every non-green node ends with a one-line justification, so a colour stays audit
 ```
 > purple: user said on 10-25, "we ship on Fridays from now on"
 ```
+
+## Knowledge-base health, and what the numbers mean
+
+The settings page shows one health line above the heatmap: `Knowledge base: 34 nodes / 128k chars · 3 dangling · 5 orphans · 2 near-duplicates · last consolidation 11-08`. The numbers come from the `digest` segment of `/node-memory/status.json` — aggregates only, never memory text. One sentence each:
+
+- **dangling** = a written `[[target]]` resolves to no node (neither a file name nor a frontmatter `name` matches it).
+- **orphan** = a digest node with no inbound link (links from daily pages count as inbound — it is an orphan only when nothing points at it).
+- **near-duplicate** = two digest nodes whose token bags score Jaccard ≥ 0.8 (Chinese compares by character bigram). Reported only, never merged automatically; merging is the consolidator's call.
+- **the index page is counted separately**: `digest/index.md` is generated, so it stays out of nodes, chars, the heatmap, and the total; its size ships on its own as `indexPage.chars`.
+
+These numbers are a **warning**, not a trigger: however many dangling links or duplicates pile up, no consolidation starts on its own.
+
+## Capture and reconciliation (behaviour changes in 0.5.0)
+
+- **A shorter daily excerpt block is expected, not lost data.** Capture works per turn: `session/dialog/*.jsonl` still keeps the full transcript (the model's mid-turn narration and interrupted half-replies included), but the `daily/` auto block records only the user's words and each turn's **final reply** — narration no longer reaches the daily page; find it in the transcript. The user's words likewise exclude harness-injected context messages (time samples, runtime snapshots, schedule reminders: their `source.kind` is not `user`; older messages without a source still count as the user's words).
+- **`memory_dream` material carries the last 3 days of raw transcript** (hard cap 12000 chars by default; under budget pressure the newest turns win and a single oversized entry is clipped). It is ground truth for the consolidator to check old notes against. **Privacy boundary**: the raw text appears only inside `memory_dream`'s return — never in the search index, never in `/node-memory/status.json`, never written into digest nodes.
+- **Every `memory_dream` call regenerates `digest/index.md` (the pointer page over digest nodes) and `metadata/links.json` (the dangling-link graph).** Both are derived data: deletable, rebuildable, and they never touch a body node; delete them and the next `memory_dream` call restores both.
 
 ## Teams and multiple agents (0.3.0 provenance and concurrency; 0.4.0 broadcast, corrections, consolidation)
 
@@ -90,6 +107,8 @@ Two layers, one owner each:
 | `dreamEnabled` | `false` | the consolidation switch |
 | `dreamCron` | `0 23 * * *` | five-field cron |
 | `dreamTimeZone` | `Asia/Shanghai` | IANA zone; empty means host-local |
+| `briefEnabled` | `false` | session-brief switch: when on, a new session gets a five-section brief injected after the guidance (digest nodes only). "About you" prefers declared preferences (`user-declared` before recency); "superseded" lists only nodes carrying a `supersedes` chain, and stays empty when none exists. Off by default — enabling it is an A/B experiment, not a default. |
+| `briefBudget` | `900` | total brief budget in characters (200–4000); over budget, rows drop whole by section order — current state first, superseded next, about you last — with every non-empty section keeping at least one row; headings and placeholders never drop. |
 
 The mount `config:` block also carries three mount-only keys: `workspace` (the workspace path), `agentName` (a fixed writer identity, for team mounts that distinguish members; empty derives it from the session), and `dreamExecutor` (the designated consolidation executor, usually the main agent or the librarian; empty means any agent may consolidate).
 
